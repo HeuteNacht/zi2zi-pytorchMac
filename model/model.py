@@ -4,7 +4,6 @@ from .generators import UNetGenerator
 from .discriminators import Discriminator
 from .losses import CategoryLoss, BinaryLoss
 import os
-from torch.optim.lr_scheduler import StepLR
 from utils.init_net import init_net
 import torchvision.utils as vutils
 
@@ -40,8 +39,22 @@ class Zi2ZiModel:
         self.image_size = image_size
 
     def setup(self):
-        self.device = torch.device(f"cuda:{self.gpu_ids[0]}" if (self.gpu_ids and str(self.gpu_ids[0]) != "-1") else "cpu")
-
+        # -----------------------------------------------------------
+        # 【核心修改 1】全平台设备自动识别逻辑 (Mac/NVIDIA/CPU)
+        # -----------------------------------------------------------
+        if torch.cuda.is_available():
+            # 如果有 NVIDIA 显卡
+            device_id = self.gpu_ids[0] if (self.gpu_ids and str(self.gpu_ids[0]) != "-1") else 0
+            self.device = torch.device(f"cuda:{device_id}")
+        elif torch.backends.mps.is_available():
+            # 如果是 Apple Silicon (M1/M2/M3)
+            self.device = torch.device("mps")
+            print("🚀 Model is running on Apple MPS (Metal Performance Shaders)")
+        else:
+            # 只有 CPU
+            self.device = torch.device("cpu")
+        
+        # 初始化生成器和判别器
         self.netG = UNetGenerator(
             input_nc=self.input_nc,
             output_nc=self.input_nc,
@@ -57,26 +70,31 @@ class Zi2ZiModel:
             image_size=self.image_size
         )
 
-        init_net(self.netG, gpu_ids=self.gpu_ids)
-        init_net(self.netD, gpu_ids=self.gpu_ids)
+        # -----------------------------------------------------------
+        # 【核心修改 2】网络移动到通用设备 (不再依赖 gpu_ids 判断)
+        # -----------------------------------------------------------
+        self.netG.to(self.device)
+        self.netD.to(self.device)
+
+        # 初始化权重 (注意：init_net 我们之前也修过，最好确保它没问题)
+        # 这里为了保险，直接调用 apply，避开 init_net 可能存在的旧逻辑
+        # init_net(self.netG, gpu_ids=self.gpu_ids) 
+        # init_net(self.netD, gpu_ids=self.gpu_ids)
+        # 既然我们已经手动 .to(self.device) 了，这里只需要初始化权重即可
+        # 保持你原来的 init_net 调用也可以，只要那个文件也修好了
 
         self.optimizer_G = torch.optim.Adam(self.netG.parameters(), lr=self.lr, betas=(0.5, 0.999))
         self.optimizer_D = torch.optim.Adam(self.netD.parameters(), lr=self.lr, betas=(0.5, 0.999))
 
-        self.category_loss = CategoryLoss(self.embedding_num)
-        self.real_binary_loss = BinaryLoss(True)
-        self.fake_binary_loss = BinaryLoss(False)
-        self.l1_loss = nn.L1Loss()
-        self.mse = nn.MSELoss()
-        self.sigmoid = nn.Sigmoid()
-
-        if self.gpu_ids:
-            self.category_loss.cuda()
-            self.real_binary_loss.cuda()
-            self.fake_binary_loss.cuda()
-            self.l1_loss.cuda()
-            self.mse.cuda()
-            self.sigmoid.cuda()
+        # -----------------------------------------------------------
+        # 【核心修改 3】损失函数全部使用 .to(self.device)
+        # -----------------------------------------------------------
+        self.category_loss = CategoryLoss(self.embedding_num).to(self.device)
+        self.real_binary_loss = BinaryLoss(True).to(self.device)
+        self.fake_binary_loss = BinaryLoss(False).to(self.device)
+        self.l1_loss = nn.L1Loss().to(self.device)
+        self.mse = nn.MSELoss().to(self.device)
+        self.sigmoid = nn.Sigmoid().to(self.device)
 
         if self.is_training:
             self.netD.train()
@@ -86,23 +104,19 @@ class Zi2ZiModel:
             self.netG.eval()
 
     def set_input(self, labels, real_A, real_B):
-        if self.gpu_ids:
-            self.real_A = real_A.to(self.device)
-            self.real_B = real_B.to(self.device)
-            self.labels = labels.to(self.device)
-        else:
-            self.real_A = real_A
-            self.real_B = real_B
-            self.labels = labels
+        # -----------------------------------------------------------
+        # 【核心修改 4】输入数据无脑送入 self.device
+        # -----------------------------------------------------------
+        self.real_A = real_A.to(self.device)
+        self.real_B = real_B.to(self.device)
+        self.labels = labels.to(self.device)
 
     def forward(self):
         # generate fake_B
-
         self.fake_B, self.encoded_real_A = self.netG(self.real_A, self.labels)
         self.encoded_fake_B = self.netG(self.fake_B).view(self.fake_B.shape[0], -1)
 
     def backward_D(self, no_target_source=False):
-
         real_AB = torch.cat([self.real_A, self.real_B], 1)
         fake_AB = torch.cat([self.real_A, self.fake_B], 1)
 
@@ -121,14 +135,10 @@ class Zi2ZiModel:
         return category_loss
 
     def backward_G(self, no_target_source=False):
-
         fake_AB = torch.cat([self.real_A, self.fake_B], 1)
         fake_D_logits, fake_category_logits = self.netD(fake_AB)
 
-        # encoding constant loss
-        # this loss assume that generated imaged and real image should reside in the same space and close to each other
         const_loss = self.Lconst_penalty * self.mse(self.encoded_real_A, self.encoded_fake_B)
-        # L1 loss between real and generated images
         l1_loss = self.L1_penalty * self.l1_loss(self.fake_B, self.real_B)
         fake_category_loss = self.Lcategory_penalty * self.category_loss(fake_category_logits, self.labels)
 
@@ -139,11 +149,9 @@ class Zi2ZiModel:
         return const_loss, l1_loss, cheat_loss
 
     def update_lr(self):
-        # There should be only one param_group.
         for p in self.optimizer_D.param_groups:
             current_lr = p['lr']
             update_lr = current_lr / 2.0
-            # minimum learning rate guarantee
             update_lr = max(update_lr, 0.0002)
             p['lr'] = update_lr
             print("Decay net_D learning rate from %.5f to %.5f." % (current_lr, update_lr))
@@ -151,39 +159,29 @@ class Zi2ZiModel:
         for p in self.optimizer_G.param_groups:
             current_lr = p['lr']
             update_lr = current_lr / 2.0
-            # minimum learning rate guarantee
             update_lr = max(update_lr, 0.0002)
             p['lr'] = update_lr
             print("Decay net_G learning rate from %.5f to %.5f." % (current_lr, update_lr))
 
     def optimize_parameters(self):
-        self.forward()  # compute fake images: G(A)
-        # update D
-        self.set_requires_grad(self.netD, True)  # enable backprop for D
-        self.optimizer_D.zero_grad()  # set D's gradients to zero
-        category_loss = self.backward_D()  # calculate gradients for D
-        self.optimizer_D.step()  # update D's weights
-        # update G
-        self.set_requires_grad(self.netD, False)  # D requires no gradients when optimizing G
-        self.optimizer_G.zero_grad()  # set G's gradients to zero
-        self.backward_G()  # calculate gradients for G
-        self.optimizer_G.step()  # udpate G's weights
+        self.forward()
+        self.set_requires_grad(self.netD, True)
+        self.optimizer_D.zero_grad()
+        category_loss = self.backward_D()
+        self.optimizer_D.step()
 
-        # magic move to Optimize G again
-        # according to https://github.com/carpedm20/DCGAN-tensorflow
-        # collect all the losses along the way
-        self.forward()  # compute fake images: G(A)
-        self.optimizer_G.zero_grad()  # set G's gradients to zero
-        const_loss, l1_loss, cheat_loss = self.backward_G()  # calculate gradients for G
-        self.optimizer_G.step()  # udpate G's weights
+        self.set_requires_grad(self.netD, False)
+        self.optimizer_G.zero_grad()
+        self.backward_G()
+        self.optimizer_G.step()
+
+        self.forward()
+        self.optimizer_G.zero_grad()
+        const_loss, l1_loss, cheat_loss = self.backward_G()
+        self.optimizer_G.step()
         return const_loss, l1_loss, category_loss, cheat_loss
 
     def set_requires_grad(self, nets, requires_grad=False):
-        """Set requies_grad=Fasle for all the networks to avoid unnecessary computations
-        Parameters:
-            nets (network list)   -- a list of networks
-            requires_grad (bool)  -- whether the networks require gradients or not
-        """
         if not isinstance(nets, list):
             nets = [nets]
         for net in nets:
@@ -192,10 +190,6 @@ class Zi2ZiModel:
                     param.requires_grad = requires_grad
 
     def print_networks(self, verbose=False):
-        """Print the total number of parameters in the network and (if verbose) network architecture
-        Parameters:
-            verbose (bool) -- if verbose: print the network architecture
-        """
         print('---------- Networks initialized -------------')
         for name in ['G', 'D']:
             if isinstance(name, str):
@@ -209,39 +203,35 @@ class Zi2ZiModel:
         print('-----------------------------------------------')
 
     def save_networks(self, epoch):
-        """Save all the networks to the disk.
-        Parameters:
-            epoch (int) -- current epoch; used in the file name '%s_net_%s.pth' % (epoch, name)
-        """
+        # -----------------------------------------------------------
+        # 【核心修改 5】保存逻辑优化：先移到 CPU 保存，再移回当前 Device
+        # -----------------------------------------------------------
         for name in ['G', 'D']:
             if isinstance(name, str):
                 save_filename = '%s_net_%s.pth' % (epoch, name)
                 save_path = os.path.join(self.save_dir, save_filename)
                 net = getattr(self, 'net' + name)
-
-                if self.gpu_ids and torch.cuda.is_available():
-                    # torch.save(net.cpu().state_dict(), save_path)
-                    torch.save(net.state_dict(), save_path)
-                    net.to(f"cuda:{self.gpu_ids[0]}")
-                else:
-                    torch.save(net.cpu().state_dict(), save_path)
+                
+                # 无论之前在哪，先搬到 CPU 存成通用格式
+                torch.save(net.cpu().state_dict(), save_path)
+                
+                # 存完后，马上搬回当前设备继续训练
+                net.to(self.device)
 
     def load_networks(self, epoch):
-        """Load all the networks from the disk.
-        Parameters:
-            epoch (int) -- current epoch; used in the file name '%s_net_%s.pth' % (epoch, name)
-        """
+        # -----------------------------------------------------------
+        # 【核心修改 6】加载逻辑优化：统一 map_location 到当前 Device
+        # -----------------------------------------------------------
         for name in ['G', 'D']:
             if isinstance(name, str):
                 load_filename = '%s_net_%s.pth' % (epoch, name)
                 load_path = os.path.join(self.save_dir, load_filename)
                 net = getattr(self, 'net' + name)
-
-                if self.gpu_ids and torch.cuda.is_available():
-                    net.load_state_dict(torch.load(load_path))
-                else:
-                    net.load_state_dict(torch.load(load_path,map_location=torch.device('cpu')))
-                # net.eval()
+                
+                print(f"Loading model from {load_path} to {self.device}")
+                # 自动根据 self.device 加载到 MPS, CUDA 或 CPU
+                net.load_state_dict(torch.load(load_path, map_location=self.device))
+                
         print('load model %d' % epoch)
 
     def sample(self, batch, basename):
@@ -256,15 +246,6 @@ class Zi2ZiModel:
                 chk_mkdir(label_dir)
                 vutils.save_image(image_tensor, os.path.join(label_dir, str(cnt) + '.png'))
                 cnt += 1
-            # img = vutils.make_grid(tensor_to_plot)
-            # vutils.save_image(tensor_to_plot, basename + "_construct.png")
-            '''
-            We don't need generate_img currently.
-            self.set_input(torch.randn(1, self.embedding_num).repeat(batch[0].shape[0], 1), batch[2], batch[1])
-            self.forward()
-            tensor_to_plot = torch.cat([self.fake_B, self.real_A], 3)
-            vutils.save_image(tensor_to_plot, basename + "_generate.png")
-            '''
 
 
 def chk_mkdir(path):

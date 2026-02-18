@@ -62,11 +62,7 @@ def main():
 
     start_time = time.time()
 
-    # train_dataset = DatasetFromObj(os.path.join(data_dir, 'train.obj'),
-    #                                augment=True, bold=True, rotate=True, blur=True)
-    # val_dataset = DatasetFromObj(os.path.join(data_dir, 'val.obj'))
-    # dataloader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True)
-
+    # 1. 初始化模型
     model = Zi2ZiModel(
         input_nc=args.input_nc,
         embedding_num=args.embedding_num,
@@ -78,17 +74,45 @@ def main():
     )
     model.setup()
     model.print_networks(True)
+
+    # 2. 预加载一次数据集以获取每个 Epoch 的步数 (用于计算 start_epoch)
+    # 这一步很快，只是为了读取长度
+    temp_dataset = DatasetFromObj(
+        os.path.join(data_dir, 'train.obj'),
+        input_nc=args.input_nc,
+        augment=True,
+        bold=False,
+        rotate=False,
+        blur=True
+    )
+    steps_per_epoch = math.ceil(len(temp_dataset) / args.batch_size)
+    print(f"📏 每个 Epoch 包含 {steps_per_epoch} 个 Steps")
+
+    # 3. 智能恢复训练逻辑
     if args.resume:
         model.load_networks(args.resume)
+        global_steps = args.resume
+        start_epoch = global_steps // steps_per_epoch
+        print(f"🔄 恢复训练模式: 从 Epoch {start_epoch}, Step {global_steps} 继续...")
 
-    # val dataset load only once, no shuffle
+        # 【关键修复】如果恢复的步数很多，需要手动衰减学习率以匹配当前进度
+        # 例如：如果 schedule 是 10，你从 Epoch 35 开始，那么需要衰减 3 次
+        decay_times = start_epoch // args.schedule
+        if decay_times > 0:
+            print(f"📉 检测到跳过 {start_epoch} 个 Epoch，正在自动执行 {decay_times} 次学习率衰减...")
+            for _ in range(decay_times):
+                model.update_lr()
+    else:
+        global_steps = 0
+        start_epoch = 0
+
+    # 4. 加载验证集 (只加载一次)
     val_dataset = DatasetFromObj(os.path.join(data_dir, 'val.obj'), input_nc=args.input_nc)
     val_dataloader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False)
 
-    global_steps = 0
-
-    for epoch in range(args.epoch):
-        # generate train dataset every epoch so that different styles of saved char imgs can be trained.
+    # 5. 开始循环 (从 start_epoch 开始，而不是 0)
+    for epoch in range(start_epoch, args.epoch):
+        # 保持原有逻辑：每个 Epoch 重新创建 dataset 以应用不同的随机增强
         train_dataset = DatasetFromObj(
             os.path.join(data_dir, 'train.obj'),
             input_nc=args.input_nc,
@@ -99,28 +123,40 @@ def main():
         )
         total_batches = math.ceil(len(train_dataset) / args.batch_size)
         dataloader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True)
+
         for bid, batch in enumerate(dataloader):
             model.set_input(batch[0], batch[2], batch[1])
             const_loss, l1_loss, category_loss, cheat_loss = model.optimize_parameters()
+            
             if bid % 100 == 0:
                 passed = time.time() - start_time
                 log_format = "Epoch: [%2d], [%4d/%4d] time: %4.2f, d_loss: %.5f, g_loss: %.5f, " + \
                              "category_loss: %.5f, cheat_loss: %.5f, const_loss: %.5f, l1_loss: %.5f"
                 print(log_format % (epoch, bid, total_batches, passed, model.d_loss.item(), model.g_loss.item(),
                                     category_loss, cheat_loss, const_loss, l1_loss))
-            if global_steps % args.checkpoint_steps == 0:
+            
+            # 保存 Checkpoint
+            if global_steps % args.checkpoint_steps == 0 and global_steps != args.resume:
                 model.save_networks(global_steps)
                 print("Checkpoint: save checkpoint step %d" % global_steps)
+            
+            # 保存采样图片
             if global_steps % args.sample_steps == 0:
                 for vbid, val_batch in enumerate(val_dataloader):
                     model.sample(val_batch, os.path.join(sample_dir, str(global_steps)))
                 print("Sample: sample step %d" % global_steps)
+            
+            # 步数累加
             global_steps += 1
+
+        # 每个 Schedule 周期衰减学习率
         if (epoch + 1) % args.schedule == 0:
             model.update_lr()
+
+    # 循环结束后做最后的保存
     for vbid, val_batch in enumerate(val_dataloader):
         model.sample(val_batch, os.path.join(sample_dir, str(global_steps)))
-        print("Checkpoint: save checkpoint step %d" % global_steps)
+    print("Checkpoint: save checkpoint step %d" % global_steps)
     model.save_networks(global_steps)
 
 

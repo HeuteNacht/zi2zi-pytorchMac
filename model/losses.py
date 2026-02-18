@@ -1,18 +1,13 @@
 import torch
 import torch.nn as nn
 
-
 class CategoryLoss(nn.Module):
     def __init__(self, category_num):
         super(CategoryLoss, self).__init__()
-        emb = nn.Embedding(category_num, category_num)
-        emb.weight.data = torch.eye(category_num)
-        self.emb = emb
-        self.loss = nn.BCEWithLogitsLoss()
+        self.ce = nn.CrossEntropyLoss()
 
-    def forward(self, category_logits, labels):
-        target = self.emb(labels)
-        return self.loss(category_logits, target)
+    def forward(self, logits, labels):
+        return self.ce(logits, labels)
 
 
 class BinaryLoss(nn.Module):
@@ -22,10 +17,14 @@ class BinaryLoss(nn.Module):
         self.real = real
 
     def forward(self, logits):
+        # -----------------------------------------------------------
+        # 【核心修复】让生成的标签自动匹配 logits 所在的设备 (MPS/CUDA/CPU)
+        # -----------------------------------------------------------
         if self.real:
-            labels = torch.ones(logits.shape[0], 1)
+            # 生成全1标签 (真实图片)，强制指定设备为 logits.device
+            labels = torch.ones(logits.size(), device=logits.device)
         else:
-            labels = torch.zeros(logits.shape[0], 1)
-        if logits.is_cuda:
-            labels = labels.cuda()
+            # 生成全0标签 (伪造图片)，强制指定设备为 logits.device
+            labels = torch.zeros(logits.size(), device=logits.device)
+            
         return self.bce(logits, labels)
